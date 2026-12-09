@@ -1,0 +1,1073 @@
+mkdir -p ~/career_academy/templates
+cd ~/career_academy
+from flask import Flask, render_template, request, redirect, url_for, session, flash
+import sqlite3
+import os
+from datetime import datetime
+from werkzeug.security import generate_password_hash, check_password_hash
+
+app = Flask(__name__)
+app.secret_key = "career_academy_full_production_2026"
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(BASE_DIR, "academy.db")
+
+def get_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_db():
+    conn = get_db()
+    c = conn.cursor()
+
+    c.execute("""CREATE TABLE IF NOT EXISTS admin_config (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        password_hash TEXT NOT NULL
+    )""")
+
+    c.execute("""CREATE TABLE IF NOT EXISTS announcements (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT NOT NULL,
+        details TEXT NOT NULL,
+        date_posted TEXT NOT NULL
+    )""")
+
+    c.execute("""CREATE TABLE IF NOT EXISTS notes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        class_name TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        title TEXT NOT NULL,
+        link TEXT NOT NULL
+    )""")
+
+    c.execute("""CREATE TABLE IF NOT EXISTS admissions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        student_name TEXT NOT NULL,
+        father_name TEXT NOT NULL,
+        program TEXT NOT NULL,
+        phone TEXT NOT NULL,
+        submitted_at TEXT NOT NULL
+    )""")
+
+    c.execute("""CREATE TABLE IF NOT EXISTS students (
+        roll_no TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        father_name TEXT NOT NULL,
+        program TEXT NOT NULL,
+        phone TEXT NOT NULL DEFAULT ''
+    )""")
+
+    c.execute("""CREATE TABLE IF NOT EXISTS teachers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT UNIQUE NOT NULL,
+        password_hash TEXT NOT NULL,
+        password_plain TEXT NOT NULL,
+        name TEXT NOT NULL,
+        subject TEXT NOT NULL
+    )""")
+
+    c.execute("""CREATE TABLE IF NOT EXISTS test_results (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        roll_no TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        test_title TEXT NOT NULL,
+        obtained_marks REAL NOT NULL,
+        total_marks REAL NOT NULL,
+        test_date TEXT NOT NULL,
+        teacher_name TEXT NOT NULL
+    )""")
+
+    if c.execute("SELECT COUNT(*) FROM announcements").fetchone()[0] == 0:
+        c.execute(
+            "INSERT INTO announcements (title, details, date_posted) VALUES (?, ?, ?)",
+            (
+                "Admissions Open 2026-27",
+                "Matric, Intermediate (F.Sc, I.C.S, I.Com, F.A) aur ADP (B.A, B.Com) classes ke dakhlay jari hain. Timings: 4:00 PM - 9:00 PM.",
+                datetime.now().strftime("%d %b, %Y"),
+            ),
+        )
+
+    conn.commit()
+    conn.close()
+
+def safe_float(val, default=-1.0):
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+init_db()
+
+@app.route("/", methods=["GET", "POST"])
+def home():
+    active_tab = request.args.get("tab", "admission")
+    if active_tab not in ("admission", "report"):
+        active_tab = "admission"
+
+    searched_roll = ""
+    student = None
+    results = []
+    overall_pct = None
+    weak_subjects = []
+
+    conn = get_db()
+
+    if request.method == "POST":
+        form_action = request.form.get("form_action", "")
+
+        if form_action == "admission":
+            student_name = request.form.get("student_name", "").strip()
+            father_name = request.form.get("father_name", "").strip()
+            program = request.form.get("program", "").strip()
+            phone = request.form.get("phone", "").strip()
+            if student_name and father_name and program and phone:
+                submitted_at = datetime.now().strftime("%d %b, %Y %I:%M %p")
+                conn.execute(
+                    "INSERT INTO admissions (student_name, father_name, program, phone, submitted_at) VALUES (?, ?, ?, ?, ?)",
+                    (student_name, father_name, program, phone, submitted_at),
+                )
+                conn.commit()
+                flash("Aapki admission request submit ho gayi hai! Academy jald rabta karegi.", "success")
+            else:
+                flash("Barah-e-karam sab fields mukammal karein.", "error")
+            conn.close()
+            return redirect(url_for("home", tab="admission"))
+
+        elif form_action == "check_report":
+            active_tab = "report"
+            searched_roll = request.form.get("roll_no", "").strip()
+            if searched_roll:
+                student = conn.execute(
+                    "SELECT roll_no, name, father_name, program, phone FROM students WHERE roll_no = ?",
+                    (searched_roll,),
+                ).fetchone()
+                results = conn.execute(
+                    "SELECT * FROM test_results WHERE roll_no = ? ORDER BY id DESC",
+                    (searched_roll,),
+                ).fetchall()
+
+                if results:
+                    tot_obt = sum(r["obtained_marks"] for r in results)
+                    tot_max = sum(r["total_marks"] for r in results)
+                    if tot_max > 0:
+                        overall_pct = round((tot_obt / tot_max) * 100, 1)
+
+                    subj_map = {}
+                    for r in results:
+                        sn = r["subject"]
+                        if sn not in subj_map:
+                            subj_map[sn] = {"obt": 0.0, "max": 0.0}
+                        subj_map[sn]["obt"] += r["obtained_marks"]
+                        subj_map[sn]["max"] += r["total_marks"]
+
+                    for sn, vals in subj_map.items():
+                        if vals["max"] > 0 and (vals["obt"] / vals["max"]) * 100 < 60:
+                            weak_subjects.append(sn)
+
+            if not student and not results:
+                flash("Is Roll Number ka koi student ya test record nahi mila.", "error")
+
+    announcements = conn.execute("SELECT * FROM announcements ORDER BY id DESC").fetchall()
+    notes = conn.execute("SELECT * FROM notes ORDER BY id DESC").fetchall()
+    conn.close()
+
+    return render_template(
+        "index.html",
+        active_tab=active_tab,
+        announcements=announcements,
+        notes=notes,
+        searched_roll=searched_roll,
+        student=student,
+        results=results,
+        overall_pct=overall_pct,
+        weak_subjects=weak_subjects,
+    )
+
+@app.route("/teacher", methods=["GET", "POST"])
+def teacher_portal():
+    conn = get_db()
+
+    if request.method == "POST" and request.form.get("form_type") == "login":
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "").strip()
+        teacher = conn.execute("SELECT * FROM teachers WHERE username = ?", (username,)).fetchone()
+        if teacher and check_password_hash(teacher["password_hash"], password):
+            session["t_id"] = teacher["id"]
+            session["t_name"] = teacher["name"]
+            session["t_subject"] = teacher["subject"]
+            flash(f"Welcome {teacher['name']} ({teacher['subject']})", "success")
+        else:
+            flash("Galat Teacher Username ya Password!", "error")
+        conn.close()
+        return redirect(url_for("teacher_portal"))
+
+    if not session.get("t_id"):
+        conn.close()
+        return render_template("teacher.html", logged_in=False)
+
+    t_subject = session.get("t_subject", "")
+    t_name = session.get("t_name", "")
+
+    if request.method == "POST" and request.form.get("form_type") == "add_test":
+        roll_no = request.form.get("roll_no", "").strip()
+        test_title = request.form.get("test_title", "").strip()
+        obtained = safe_float(request.form.get("obtained_marks"), -1)
+        total = safe_float(request.form.get("total_marks"), -1)
+        test_date = request.form.get("test_date", "").strip() or datetime.now().strftime("%d %b, %Y")
+
+        stu_exists = conn.execute("SELECT roll_no FROM students WHERE roll_no = ?", (roll_no,)).fetchone()
+        if not stu_exists:
+            flash(f"Roll No {roll_no} system mein registered nahi hai. Pehle Admin se roll number assign karwayein.", "error")
+        elif not test_title or total <= 0 or obtained < 0 or obtained > total:
+            flash("Test title aur marks sahi enter karein (0 se Total Marks ke darmiyan).", "error")
+        else:
+            conn.execute(
+                """INSERT INTO test_results (roll_no, subject, test_title, obtained_marks, total_marks, test_date, teacher_name)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (roll_no, t_subject, test_title, obtained, total, test_date, t_name),
+            )
+            conn.commit()
+            flash(f"{t_subject} ka test result Roll #{roll_no} ke liye save ho gaya.", "success")
+        conn.close()
+        return redirect(url_for("teacher_portal"))
+
+    my_tests = conn.execute(
+        "SELECT * FROM test_results WHERE LOWER(subject) = LOWER(?) ORDER BY id DESC",
+        (t_subject,),
+    ).fetchall()
+    conn.close()
+    return render_template(
+        "teacher.html",
+        logged_in=True,
+        teacher_name=t_name,
+        teacher_subject=t_subject,
+        my_tests=my_tests,
+    )
+
+@app.route("/teacher/logout")
+def teacher_logout():
+    for k in ["t_id", "t_name", "t_subject"]:
+        session.pop(k, None)
+    return redirect(url_for("teacher_portal"))
+
+@app.route("/admin", methods=["GET", "POST"])
+def admin_portal():
+    conn = get_db()
+    cfg = conn.execute("SELECT password_hash FROM admin_config WHERE id = 1").fetchone()
+    needs_setup = cfg is None
+
+    if request.method == "POST":
+        form_type = request.form.get("form_type", "")
+
+        if form_type == "set_admin_password" and needs_setup:
+            new_pw = request.form.get("new_password", "").strip()
+            confirm_pw = request.form.get("confirm_password", "").strip()
+            if len(new_pw) < 4:
+                flash("Password kam az kam 4 characters ka rakhein.", "error")
+            elif new_pw != confirm_pw:
+                flash("Dono passwords match nahi kar rahe.", "error")
+            else:
+                conn.execute(
+                    "INSERT INTO admin_config (id, password_hash) VALUES (1, ?)",
+                    (generate_password_hash(new_pw),),
+                )
+                conn.commit()
+                session["admin_ok"] = True
+                flash("Admin password set ho gaya!", "success")
+            conn.close()
+            return redirect(url_for("admin_portal"))
+
+        if form_type == "admin_login" and not needs_setup:
+            pw = request.form.get("password", "")
+            if pw and check_password_hash(cfg["password_hash"], pw):
+                session["admin_ok"] = True
+            else:
+                flash("Galat admin password!", "error")
+            conn.close()
+            return redirect(url_for("admin_portal"))
+
+    if needs_setup:
+        conn.close()
+        return render_template("admin.html", needs_setup=True, logged_in=False)
+
+    if not session.get("admin_ok"):
+        conn.close()
+        return render_template("admin.html", needs_setup=False, logged_in=False)
+
+    if request.method == "POST":
+        action = request.form.get("action", "")
+
+        if action == "add_student":
+            rno = request.form.get("roll_no", "").strip()
+            name = request.form.get("name", "").strip()
+            father_name = request.form.get("father_name", "").strip()
+            program = request.form.get("program", "").strip()
+            phone = request.form.get("phone", "").strip()
+            adm_id = request.form.get("from_adm_id", "").strip()
+
+            if rno and name and father_name:
+                conn.execute(
+                    """INSERT INTO students (roll_no, name, father_name, program, phone)
+                       VALUES (?, ?, ?, ?, ?)
+                       ON CONFLICT(roll_no) DO UPDATE SET
+                       name=excluded.name, father_name=excluded.father_name,
+                       program=excluded.program, phone=excluded.phone""",
+                    (rno, name, father_name, program, phone),
+                )
+                if adm_id:
+                    conn.execute("DELETE FROM admissions WHERE id = ?", (adm_id,))
+                conn.commit()
+                flash(f"Student {name} ko Roll #{rno} assign ho gaya!", "success")
+            else:
+                flash("Roll No, Name aur Father Name zaroori hain.", "error")
+            conn.close()
+            return redirect(url_for("admin_portal"))
+
+        elif action == "delete_admission":
+            adm_id = request.form.get("adm_id", "").strip()
+            if adm_id:
+                conn.execute("DELETE FROM admissions WHERE id = ?", (adm_id,))
+                conn.commit()
+                flash("Admission request remove kar di gayi.", "success")
+            conn.close()
+            return redirect(url_for("admin_portal"))
+
+        elif action == "remove_student":
+            rno = request.form.get("roll_no", "").strip()
+            if rno:
+                conn.execute("DELETE FROM students WHERE roll_no = ?", (rno,))
+                conn.execute("DELETE FROM test_results WHERE roll_no = ?", (rno,))
+                conn.commit()
+                flash(f"Student Roll #{rno} remove kar diya gaya.", "success")
+            conn.close()
+            return redirect(url_for("admin_portal"))
+
+        elif action == "add_teacher":
+            t_name = request.form.get("t_name", "").strip()
+            t_subject = request.form.get("t_subject", "").strip()
+            t_user = request.form.get("t_user", "").strip()
+            t_pass = request.form.get("t_pass", "").strip()
+            if t_name and t_subject and t_user and t_pass:
+                try:
+                    conn.execute(
+                        "INSERT INTO teachers (username, password_hash, password_plain, name, subject) VALUES (?, ?, ?, ?, ?)",
+                        (t_user, generate_password_hash(t_pass), t_pass, t_name, t_subject),
+                    )
+                    conn.commit()
+                    flash(f"Teacher '{t_name}' ({t_subject}) add ho gaya.", "success")
+                except sqlite3.IntegrityError:
+                    flash("Yeh teacher username pehle se mojood hai.", "error")
+            else:
+                flash("Teacher ki sab details darj karein.", "error")
+            conn.close()
+            return redirect(url_for("admin_portal"))
+
+        elif action == "remove_teacher":
+            tid = request.form.get("teacher_id", "").strip()
+            if tid:
+                conn.execute("DELETE FROM teachers WHERE id = ?", (tid,))
+                conn.commit()
+                flash("Teacher remove kar diya gaya.", "success")
+            conn.close()
+            return redirect(url_for("admin_portal"))
+
+        elif action == "admin_add_test":
+            rno = request.form.get("roll_no", "").strip()
+            subj = request.form.get("subject", "").strip()
+            title = request.form.get("test_title", "").strip()
+            obt = safe_float(request.form.get("obtained_marks"), -1)
+            tot = safe_float(request.form.get("total_marks"), -1)
+            if rno and subj and title and tot > 0 and 0 <= obt <= tot:
+                conn.execute(
+                    """INSERT INTO test_results (roll_no, subject, test_title, obtained_marks, total_marks, test_date, teacher_name)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (rno, subj, title, obt, tot, datetime.now().strftime("%d %b, %Y"), "Admin"),
+                )
+                conn.commit()
+                flash("Test result add ho gaya.", "success")
+            else:
+                flash("Test details ya marks sahi nahi hain.", "error")
+            conn.close()
+            return redirect(url_for("admin_portal"))
+
+        elif action == "delete_test":
+            tid = request.form.get("id", "").strip()
+            if tid:
+                conn.execute("DELETE FROM test_results WHERE id = ?", (tid,))
+                conn.commit()
+                flash("Test record delete ho gaya.", "success")
+            conn.close()
+            return redirect(url_for("admin_portal"))
+
+        elif action == "add_announcement":
+            title = request.form.get("title", "").strip()
+            details = request.form.get("details", "").strip()
+            if title and details:
+                conn.execute(
+                    "INSERT INTO announcements (title, details, date_posted) VALUES (?, ?, ?)",
+                    (title, details, datetime.now().strftime("%d %b, %Y")),
+                )
+                conn.commit()
+                flash("Announcement publish ho gayi.", "success")
+            conn.close()
+            return redirect(url_for("admin_portal"))
+
+        elif action == "delete_announcement":
+            aid = request.form.get("id", "").strip()
+            if aid:
+                conn.execute("DELETE FROM announcements WHERE id = ?", (aid,))
+                conn.commit()
+            conn.close()
+            return redirect(url_for("admin_portal"))
+
+        elif action == "add_note":
+            cls_name = request.form.get("class_name", "").strip()
+            subj = request.form.get("subject", "").strip()
+            title = request.form.get("title", "").strip()
+            link = request.form.get("link", "").strip()
+            if cls_name and subj and title and link:
+                conn.execute(
+                    "INSERT INTO notes (class_name, subject, title, link) VALUES (?, ?, ?, ?)",
+                    (cls_name, subj, title, link),
+                )
+                conn.commit()
+                flash("Note add ho gaya.", "success")
+            conn.close()
+            return redirect(url_for("admin_portal"))
+
+        elif action == "delete_note":
+            nid = request.form.get("id", "").strip()
+            if nid:
+                conn.execute("DELETE FROM notes WHERE id = ?", (nid,))
+                conn.commit()
+            conn.close()
+            return redirect(url_for("admin_portal"))
+
+    fill_adm_id = request.args.get("fill_adm", "").strip()
+    prefill = None
+    if fill_adm_id.isdigit():
+        prefill = conn.execute("SELECT * FROM admissions WHERE id = ?", (int(fill_adm_id),)).fetchone()
+
+    students = conn.execute(
+        "SELECT roll_no, name, father_name, program, phone FROM students ORDER BY roll_no"
+    ).fetchall()
+    teachers = conn.execute(
+        "SELECT id, username, password_plain, name, subject FROM teachers ORDER BY id DESC"
+    ).fetchall()
+    all_tests = conn.execute("SELECT * FROM test_results ORDER BY id DESC").fetchall()
+    admissions = conn.execute("SELECT * FROM admissions ORDER BY id DESC").fetchall()
+    announcements = conn.execute("SELECT * FROM announcements ORDER BY id DESC").fetchall()
+    notes = conn.execute("SELECT * FROM notes ORDER BY id DESC").fetchall()
+
+    student_reports = []
+    for s in students:
+        rno = s["roll_no"]
+        s_tests = [t for t in all_tests if t["roll_no"] == rno]
+        subj_totals = {}
+        for t in s_tests:
+            sn = t["subject"]
+            if sn not in subj_totals:
+                subj_totals[sn] = {"obt": 0.0, "max": 0.0}
+            subj_totals[sn]["obt"] += t["obtained_marks"]
+            subj_totals[sn]["max"] += t["total_marks"]
+
+        weak_books = []
+        for sn, d in subj_totals.items():
+            if d["max"] > 0 and (d["obt"] / d["max"]) * 100 < 60:
+                weak_books.append(f"{sn} ({round((d['obt']/d['max'])*100, 1)}%)")
+
+        if s_tests:
+            obt = sum(x["obtained_marks"] for x in s_tests)
+            mx = sum(x["total_marks"] for x in s_tests)
+            pct = round((obt / mx) * 100, 1) if mx > 0 else 0.0
+        else:
+            obt, mx, pct = 0.0, 0.0, 0.0
+
+        student_reports.append({
+            "roll_no": rno,
+            "name": s["name"],
+            "father_name": s["father_name"],
+            "program": s["program"],
+            "ph
+              <!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Career Academy of Science & Commerce | Lahore</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-50 text-slate-800">
+    <nav class="bg-slate-900 text-white sticky top-0 z-50 shadow-lg">
+        <div class="max-w-7xl mx-auto px-4 py-3.5 flex flex-wrap justify-between items-center gap-3">
+            <div>
+                <h1 class="text-lg md:text-xl font-extrabold text-amber-400">CAREER ACADEMY</h1>
+                <p class="text-[11px] text-slate-300">of Science & Commerce • Lahore</p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2 text-xs font-bold">
+                <button type="button" onclick="switchTab('admission')" id="nav-admission"
+                        class="px-3.5 py-2 rounded-lg transition {{ 'bg-amber-500 text-slate-950' if active_tab == 'admission' else 'bg-slate-800 text-white' }}">
+                    Admission
+                </button>
+                <button type="button" onclick="switchTab('report')" id="nav-report"
+                        class="px-3.5 py-2 rounded-lg transition {{ 'bg-amber-500 text-slate-950' if active_tab == 'report' else 'bg-slate-800 text-white' }}">
+                    Student Report
+                </button>
+                <a href="/teacher" class="px-3.5 py-2 rounded-lg bg-indigo-700 text-white">Teacher</a>
+                <a href="/admin" class="px-3.5 py-2 rounded-lg bg-slate-700 text-amber-300">Admin</a>
+            </div>
+        </div>
+    </nav>
+
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% if messages %}
+        {% for cat, msg in messages %}
+        <div class="{{ 'bg-emerald-600' if cat == 'success' else 'bg-rose-600' }} text-white text-center py-2.5 px-4 text-sm font-semibold">{{ msg }}</div>
+        {% endfor %}
+      {% endif %}
+    {% endwith %}
+
+    <header class="bg-gradient-to-br from-slate-900 via-blue-950 to-slate-900 text-white py-12 px-4 text-center">
+        <h2 class="text-3xl md:text-5xl font-extrabold mb-3">Career Academy of <span class="text-amber-400">Science & Commerce</span></h2>
+        <p class="text-slate-300 text-sm max-w-2xl mx-auto">Timings: 4:00 PM – 9:00 PM • Karim Park / Azadi Chowk East, Lahore</p>
+    </header>
+
+    <section class="max-w-5xl mx-auto px-4 -mt-6 relative z-10">
+        <div class="bg-white rounded-2xl shadow-xl border border-slate-200 p-6 md:p-8">
+            <div class="flex gap-2 mb-6 bg-slate-100 p-1.5 rounded-xl max-w-md mx-auto">
+                <button type="button" onclick="switchTab('admission')" id="pill-admission"
+                        class="flex-1 py-2.5 rounded-lg text-xs md:text-sm font-extrabold {{ 'bg-slate-900 text-amber-400 shadow' if active_tab == 'admission' else 'text-slate-600' }}">
+                    Admission
+                </button>
+                <button type="button" onclick="switchTab('report')" id="pill-report"
+                        class="flex-1 py-2.5 rounded-lg text-xs md:text-sm font-extrabold {{ 'bg-slate-900 text-amber-400 shadow' if active_tab == 'report' else 'text-slate-600' }}">
+                    Student Report
+                </button>
+            </div>
+
+            <div id="panel-admission" class="{{ '' if active_tab == 'admission' else 'hidden' }}">
+                <h3 class="text-xl font-extrabold text-slate-900 mb-4">Online Admission Form</h3>
+                <form method="POST" class="space-y-4">
+                    <input type="hidden" name="form_action" value="admission">
+                    <div class="grid md:grid-cols-2 gap-4">
+                        <div>
+                            <label class="block text-xs font-bold uppercase text-slate-700 mb-1">Student Name</label>
+                            <input type="text" name="student_name" required class="w-full px-4 py-2.5 rounded-xl border border-slate-300">
+                        </div>
+                        <div>
+                            <label class="block text-xs font-bold uppercase text-slate-700 mb-1">Father's Name</label>
+                            <input type="text" name="father_name" required class="w-full px-4 py-2.5 rounded-xl border border-slate-300">
+                        </div>
+                    </div>
+                    <div class="grid md:grid-cols-2 gap-4">
+                        <div>
+                            <label class="block text-xs font-bold uppercase text-slate-700 mb-1">Program</label>
+                            <select name="program" required class="w-full px-4 py-2.5 rounded-xl border border-slate-300">
+                                <option value="Matric (Science)">Matric (Science)</option>
+                                <option value="Matric (Arts)">Matric (Arts)</option>
+                                <option value="F.Sc Pre-Medical">F.Sc Pre-Medical</option>
+                                <option value="F.Sc Pre-Engineering">F.Sc Pre-Engineering</option>
+                                <option value="I.C.S">I.C.S</option>
+                                <option value="I.Com">I.Com</option>
+                                <option value="F.A">F.A</option>
+                                <option value="ADP (B.A / B.Com)">ADP (B.A / B.Com)</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label class="block text-xs font-bold uppercase text-slate-700 mb-1">Phone / WhatsApp</label>
+                            <input type="text" name="phone" placeholder="03XX-XXXXXXX" required class="w-full px-4 py-2.5 rounded-xl border border-slate-300">
+                        </div>
+                    </div>
+                    <button type="submit" class="w-full bg-slate-900 text-amber-400 font-extrabold py-3.5 rounded-xl">Submit Admission Request</button>
+                </form>
+            </div>
+
+            <div id="panel-report" class="{{ '' if active_tab == 'report' else 'hidden' }}">
+                <h3 class="text-xl font-extrabold text-slate-900 mb-4">Student Result & Test Marks</h3>
+                <form method="POST" class="flex flex-col sm:flex-row gap-3 mb-6">
+                    <input type="hidden" name="form_action" value="check_report">
+                    <input type="text" name="roll_no" value="{{ searched_roll }}" placeholder="Enter Roll No" required
+                           class="flex-1 px-4 py-3 rounded-xl border border-slate-300 font-semibold">
+                    <button type="submit" class="bg-amber-500 text-slate-950 font-extrabold px-6 py-3 rounded-xl">Check Result</button>
+                </form>
+
+                {% if student or results %}
+                <div class="bg-slate-50 border border-slate-200 rounded-2xl p-5">
+                    <div class="flex flex-wrap justify-between items-center gap-3 pb-4 mb-4 border-b border-slate-200">
+                        <div>
+                            <h4 class="text-lg font-extrabold text-slate-900">{{ student.name if student else 'Roll #' ~ searched_roll }}</h4>
+                            <p class="text-xs text-slate-500">
+                                Roll No: <strong>{{ searched_roll }}</strong>
+                                {% if student %} • {{ student.program }} • Father: {{ student.father_name }}{% endif %}
+                            </p>
+                            {% if weak_subjects %}
+                            <p class="text-xs text-rose-700 font-bold mt-1">Extra Practice Needed: {{ weak_subjects | join(', ') }}</p>
+                            {% endif %}
+                        </div>
+                        {% if overall_pct is not none %}
+                        <div class="bg-slate-900 text-amber-400 px-4 py-2 rounded-xl text-right">
+                            <div class="text-[11px] uppercase font-bold text-slate-300">Overall Progress</div>
+                            <div class="text-lg font-extrabold">{{ overall_pct }}%</div>
+                        </div>
+                        {% endif %}
+                    </div>
+
+                    {% if results %}
+                    <div class="overflow-x-auto">
+                        <table class="w-full text-sm text-left">
+                            <thead class="bg-slate-900 text-white">
+                                <tr>
+                                    <th class="p-3">Book / Subject</th>
+                                    <th class="p-3">Test / Paper</th>
+                                    <th class="p-3">Marks</th>
+                                    <th class="p-3">Teacher</th>
+                                    <th class="p-3">Date</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {% for r in results %}
+                                <tr class="border-b bg-white">
+                                    <td class="p-3 font-bold">{{ r.subject }}</td>
+                                    <td class="p-3">{{ r.test_title }}</td>
+                                    <td class="p-3 font-extrabold text-blue-900">{{ r.obtained_marks }} / {{ r.total_marks }}</td>
+                                    <td class="p-3">{{ r.teacher_name }}</td>
+                                    <td class="p-3 text-slate-500">{{ r.test_date }}</td>
+                                </tr>
+                                {% endfor %}
+                            </tbody>
+                        </table>
+                    </div>
+                    {% else %}
+                    <p class="text-sm text-slate-500">Abhi tak koi test marks add nahi hue.</p>
+                    {% endif %}
+                </div>
+                {% endif %}
+            </div>
+        </div>
+    </section>
+
+    <section class="bg-slate-100 py-12 px-4 mt-10">
+        <div class="max-w-7xl mx-auto grid md:grid-cols-2 gap-8">
+            <div>
+                <h3 class="text-xl font-extrabold text-slate-900 mb-4">Announcements</h3>
+                <div class="space-y-3">
+                    {% for item in announcements %}
+                    <div class="bg-white p-4 rounded-xl shadow-sm border-l-4 border-amber-500">
+                        <div class="flex justify-between items-center">
+                            <h4 class="font-bold">{{ item.title }}</h4>
+                            <span class="text-xs text-slate-400">{{ item.date_posted }}</span>
+                        </div>
+                        <p class="text-sm text-slate-600 mt-1">{{ item.details }}</p>
+                    </div>
+                    {% endfor %}
+                </div>
+            </div>
+            <div>
+                <h3 class="text-xl font-extrabold text-slate-900 mb-4">Study Notes</h3>
+                <div class="space-y-3">
+                    {% if notes %}
+                        {% for n in notes %}
+                        <div class="bg-white p-4 rounded-xl shadow-sm flex justify-between items-center">
+                            <div>
+                                <span class="text-xs font-bold bg-blue-100 text-blue-900 px-2 py-0.5 rounded">{{ n.class_name }} • {{ n.subject }}</span>
+                                <h4 class="font-bold mt-1">{{ n.title }}</h4>
+                            </div>
+                            <a href="{{ n.link }}" target="_blank" class="bg-slate-900 text-amber-400 text-xs font-bold px-3 py-2 rounded-lg">Open</a>
+                        </div>
+                        {% endfor %}
+                    {% else %}
+                        <div class="bg-white p-5 rounded-xl text-sm text-slate-500">Notes jald upload kiye jayenge.</div>
+                    {% endif %}
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <script>
+        function switchTab(tab) {
+            const admPanel = document.getElementById('panel-admission');
+            const repPanel = document.getElementById('panel-report');
+            const pillAdm = document.getElementById('pill-admission');
+            const pillRep = document.getElementById('pill-report');
+            const navAdm = document.getElementById('nav-admission');
+            const navRep = document.getElementById('nav-report');
+
+            if (tab === 'report') {
+                admPanel.classList.add('hidden');
+                repPanel.classList.remove('hidden');
+                pillRep.className = 'flex-1 py-2.5 rounded-lg text-xs md:text-sm font-extrabold bg-slate-900 text-amber-400 shadow';
+                pillAdm.className = 'flex-1 py-2.5 rounded-lg text-xs md:text-sm font-extrabold text-slate-600';
+                navRep.className = 'px-3.5 py-2 rounded-lg bg-amber-500 text-slate-950';
+                navAdm.className = 'px-3.5 py-2 rounded-lg bg-slate-800 text-white';
+            } else {
+                repPanel.classList.add('hidden');
+                admPanel.classList.remove('hidden');
+                pillAdm.className = 'flex-1 py-2.5 rounded-lg text-xs md:text-sm font-extrabold bg-slate-900 text-amber-400 shadow';
+                pillRep.className = 'flex-1 py-2.5 rounded-lg text-xs md:text-sm font-extrabold text-slate-600';
+                navAdm.className = 'px-3.5 py-2 rounded-lg bg-amber-500 text-slate-950';
+                navRep.className = 'px-3.5 py-2 rounded-lg bg-slate-800 text-white';
+            }
+        }
+    </script>
+</body>
+  </html>
+       <!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Teacher Marks Entry | Career Academy</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-indigo-50 text-slate-800 min-h-screen">
+    <nav class="bg-indigo-950 text-white px-5 py-4 flex justify-between items-center shadow">
+        <div>
+            <h1 class="font-extrabold text-lg text-indigo-300">TEACHER DESK</h1>
+            <p class="text-xs text-indigo-200">{% if logged_in %}{{ teacher_name }} • Subject: {{ teacher_subject }}{% else %}Test-Wise Student Marks Entry{% endif %}</p>
+        </div>
+        <div class="flex gap-2 text-xs font-bold">
+            <a href="/" class="bg-indigo-800 px-3 py-2 rounded-lg">Home</a>
+            {% if logged_in %}
+            <a href="/teacher/logout" class="bg-rose-600 px-3 py-2 rounded-lg">Logout</a>
+            {% endif %}
+        </div>
+    </nav>
+
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% if messages %}
+        {% for cat, msg in messages %}
+        <div class="{{ 'bg-emerald-600' if cat == 'success' else 'bg-rose-600' }} text-white text-center py-2.5 px-4 text-sm font-semibold">{{ msg }}</div>
+        {% endfor %}
+      {% endif %}
+    {% endwith %}
+
+    {% if not logged_in %}
+    <div class="max-w-md mx-auto px-4 py-14">
+        <div class="bg-white rounded-2xl shadow-lg p-7 border-t-4 border-indigo-600">
+            <h2 class="text-xl font-extrabold text-indigo-950 mb-4">Teacher Login</h2>
+            <form method="POST" class="space-y-4">
+                <input type="hidden" name="form_type" value="login">
+                <input type="text" name="username" placeholder="Username" required class="w-full px-4 py-2.5 border rounded-xl">
+                <input type="password" name="password" placeholder="Password" required class="w-full px-4 py-2.5 border rounded-xl">
+                <button type="submit" class="w-full bg-indigo-700 text-white font-bold py-3 rounded-xl">Login</button>
+            </form>
+        </div>
+    </div>
+    {% else %}
+    <div class="max-w-4xl mx-auto px-4 py-8 space-y-8">
+        <div class="bg-white rounded-2xl shadow p-6 border-l-4 border-indigo-600">
+            <h2 class="text-xl font-extrabold text-indigo-950 mb-4">Add Test Result — {{ teacher_subject }}</h2>
+            <form method="POST" class="grid sm:grid-cols-2 gap-4">
+                <input type="hidden" name="form_type" value="add_test">
+                <input type="text" name="roll_no" placeholder="Student Roll No" required class="px-4 py-2.5 border rounded-xl">
+                <input type="text" name="test_title" placeholder="Test Title (e.g. Chapter 1 Test)" required class="px-4 py-2.5 border rounded-xl">
+                <input type="number" step="0.5" name="obtained_marks" placeholder="Obtained Marks" required class="px-4 py-2.5 border rounded-xl">
+                <input type="number" step="0.5" name="total_marks" placeholder="Total Marks" required class="px-4 py-2.5 border rounded-xl">
+                <input type="text" name="test_date" placeholder="Date (optional)" class="px-4 py-2.5 border rounded-xl sm:col-span-2">
+                <button type="submit" class="sm:col-span-2 bg-indigo-700 text-white font-bold py-3 rounded-xl">Save Test Marks</button>
+            </form>
+        </div>
+
+        <div class="bg-white rounded-2xl shadow p-6">
+            <h3 class="text-lg font-extrabold mb-3">{{ teacher_subject }} Tests Added</h3>
+            <div class="overflow-x-auto">
+                <table class="w-full text-sm text-left">
+                    <thead class="bg-indigo-50 font-bold">
+                        <tr>
+                            <th class="p-2.5">Roll No</th>
+                            <th class="p-2.5">Test</th>
+                            <th class="p-2.5">Marks</th>
+                            <th class="p-2.5">Date</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for t in my_tests %}
+                        <tr class="border-b">
+                            <td class="p-2.5 font-bold">{{ t.roll_no }}</td>
+                            <td class="p-2.5">{{ t.test_title }}</td>
+                            <td class="p-2.5 font-semibold text-indigo-700">{{ t.obtained_marks }} / {{ t.total_marks }}</td>
+                            <td class="p-2.5 text-slate-500">{{ t.test_date }}</td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+    {% endif %}
+</body>
+                  </html>
+                          <!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Admin Panel | Career Academy</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-900 text-slate-100 min-h-screen">
+    <nav class="bg-slate-950 border-b border-slate-800 px-5 py-4 flex justify-between items-center">
+        <div>
+            <h1 class="font-extrabold text-lg text-amber-400">ADMIN CONTROL PANEL</h1>
+            <p class="text-xs text-slate-400">Students Progress, Weak Subjects, Teachers & Admissions</p>
+        </div>
+        <div class="flex gap-2 text-xs font-bold">
+            <a href="/" class="bg-slate-800 px-3 py-2 rounded-lg">Home</a>
+            {% if logged_in %}
+            <a href="/admin/logout" class="bg-rose-700 px-3 py-2 rounded-lg">Logout</a>
+            {% endif %}
+        </div>
+    </nav>
+
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% if messages %}
+        {% for cat, msg in messages %}
+        <div class="{{ 'bg-emerald-700' if cat == 'success' else 'bg-rose-700' }} text-white text-center py-2.5 px-4 text-sm font-semibold">{{ msg }}</div>
+        {% endfor %}
+      {% endif %}
+    {% endwith %}
+
+    {% if needs_setup %}
+    <div class="max-w-sm mx-auto px-4 py-16">
+        <div class="bg-slate-800 border border-slate-700 rounded-2xl p-7 shadow-xl">
+            <h2 class="text-xl font-extrabold text-amber-400 mb-2 text-center">Set Admin Password</h2>
+            <p class="text-xs text-slate-400 mb-5 text-center">Apna admin password set karein</p>
+            <form method="POST" class="space-y-4">
+                <input type="hidden" name="form_type" value="set_admin_password">
+                <input type="password" name="new_password" placeholder="Create Password" required class="w-full px-4 py-3 rounded-xl bg-slate-900 border border-slate-600 text-white">
+                <input type="password" name="confirm_password" placeholder="Confirm Password" required class="w-full px-4 py-3 rounded-xl bg-slate-900 border border-slate-600 text-white">
+                <button type="submit" class="w-full bg-amber-500 text-slate-950 font-extrabold py-3 rounded-xl">Save Admin Password</button>
+            </form>
+        </div>
+    </div>
+    {% elif not logged_in %}
+    <div class="max-w-sm mx-auto px-4 py-16">
+        <div class="bg-slate-800 border border-slate-700 rounded-2xl p-7 shadow-xl">
+            <h2 class="text-xl font-extrabold text-amber-400 mb-2 text-center">Admin Login</h2>
+            <form method="POST" class="space-y-4">
+                <input type="hidden" name="form_type" value="admin_login">
+                <input type="password" name="password" placeholder="Password" required class="w-full px-4 py-3 rounded-xl bg-slate-900 border border-slate-600 text-white">
+                <button type="submit" class="w-full bg-amber-500 text-slate-950 font-extrabold py-3 rounded-xl">Unlock</button>
+            </form>
+        </div>
+    </div>
+    {% else %}
+    <div class="max-w-7xl mx-auto px-4 py-8 space-y-8">
+
+        <div class="bg-slate-800 border border-slate-700 rounded-2xl p-6">
+            <h2 class="text-xl font-extrabold text-amber-400 mb-4">Students Details, Progress & Weak Subjects</h2>
+            <div class="overflow-x-auto">
+                <table class="w-full text-sm text-left">
+                    <thead class="bg-slate-950 text-slate-300">
+                        <tr>
+                            <th class="p-3">Roll No</th>
+                            <th class="p-3">Name</th>
+                            <th class="p-3">Father</th>
+                            <th class="p-3">Program</th>
+                            <th class="p-3">Phone</th>
+                            <th class="p-3">Marks</th>
+                            <th class="p-3">%</th>
+                            <th class="p-3">Needs Extra Focus</th>
+                            <th class="p-3">Remove</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for s in student_reports %}
+                        <tr class="border-b border-slate-700">
+                            <td class="p-3 font-bold text-amber-300">{{ s.roll_no }}</td>
+                            <td class="p-3 font-semibold">{{ s.name }}</td>
+                            <td class="p-3 text-slate-300">{{ s.father_name }}</td>
+                            <td class="p-3 text-slate-300">{{ s.program }}</td>
+                            <td class="p-3 text-slate-300">{{ s.phone }}</td>
+                            <td class="p-3">{{ s.obtained }} / {{ s.total }} ({{ s.tests_count }})</td>
+                            <td class="p-3 font-bold">{{ s.percentage }}%</td>
+                            <td class="p-3 text-xs font-bold {{ 'text-rose-400' if s.weak_books != 'None' else 'text-emerald-400' }}">{{ s.weak_books }}</td>
+                            <td class="p-3">
+                                <form method="POST" onsubmit="return confirm('Remove this student?');">
+                                    <input type="hidden" name="action" value="remove_student">
+                                    <input type="hidden" name="roll_no" value="{{ s.roll_no }}">
+                                    <button class="bg-rose-700 text-white text-xs font-bold px-2.5 py-1 rounded">Remove</button>
+                                </form>
+                            </td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <div class="bg-slate-800 border border-slate-700 rounded-2xl p-6">
+            <h2 class="text-xl font-extrabold text-indigo-300 mb-4">Teachers Accounts (Username & Password)</h2>
+            <div class="overflow-x-auto">
+                <table class="w-full text-sm text-left">
+                    <thead class="bg-slate-950 text-slate-300">
+                        <tr>
+                            <th class="p-3">Teacher Name</th>
+                            <th class="p-3">Book / Subject</th>
+                            <th class="p-3">Username</th>
+                            <th class="p-3">Password</th>
+                            <th class="p-3">Remove</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for t in teachers %}
+                        <tr class="border-b border-slate-700">
+                            <td class="p-3 font-bold">{{ t.name }}</td>
+                            <td class="p-3 text-indigo-300 font-semibold">{{ t.subject }}</td>
+                            <td class="p-3 font-mono text-amber-300">{{ t.username }}</td>
+                            <td class="p-3 font-mono text-emerald-300">{{ t.password_plain }}</td>
+                            <td class="p-3">
+                                <form method="POST" onsubmit="return confirm('Remove this teacher?');">
+                                    <input type="hidden" name="action" value="remove_teacher">
+                                    <input type="hidden" name="teacher_id" value="{{ t.id }}">
+                                    <button class="bg-rose-700 text-white text-xs font-bold px-2.5 py-1 rounded">Remove</button>
+                                </form>
+                            </td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <div class="grid md:grid-cols-2 gap-6">
+            <div class="bg-slate-800 border border-slate-700 rounded-2xl p-6">
+                <h3 class="text-lg font-bold text-amber-400 mb-1">Assign Roll No / Add Student</h3>
+                {% if prefill %}
+                <p class="text-xs text-emerald-400 font-bold mb-3">Inquiry loaded: {{ prefill.student_name }} — Roll No likh kar Save dabayein.</p>
+                {% endif %}
+                <form method="POST" class="space-y-3">
+                    <input type="hidden" name="action" value="add_student">
+                    <input type="hidden" name="from_adm_id" value="{{ prefill.id if prefill else '' }}">
+                    <input type="text" name="roll_no" placeholder="Set Roll No (e.g. 101)" required class="w-full p-2.5 rounded-lg bg-slate-900 border border-slate-600 text-sm">
+                    <input type="text" name="name" value="{{ prefill.student_name if prefill else '' }}" placeholder="Student Name" required class="w-full p-2.5 rounded-lg bg-slate-900 border border-slate-600 text-sm">
+                    <input type="text" name="father_name" value="{{ prefill.father_name if prefill else '' }}" placeholder="Father Name" required class="w-full p-2.5 rounded-lg bg-slate-900 border border-slate-600 text-sm">
+                    <input type="text" name="phone" value="{{ prefill.phone if prefill else '' }}" placeholder="Phone Number" class="w-full p-2.5 rounded-lg bg-slate-900 border border-slate-600 text-sm">
+                    <select name="program" class="w-full p-2.5 rounded-lg bg-slate-900 border border-slate-600 text-sm">
+                        {% for prog in ["Matric (Science)", "Matric (Arts)", "F.Sc Pre-Medical", "F.Sc Pre-Engineering", "I.C.S", "I.Com", "F.A", "ADP (B.A / B.Com)"] %}
+                        <option value="{{ prog }}" {{ 'selected' if prefill and prefill.program == prog else '' }}>{{ prog }}</option>
+                        {% endfor %}
+                    </select>
+                    <button type="submit" class="bg-amber-500 text-slate-950 font-bold px-4 py-2 rounded-lg text-sm">Save Roll No & Student</button>
+                </form>
+            </div>
+
+            <div class="bg-slate-800 border border-slate-700 rounded-2xl p-6">
+                <h3 class="text-lg font-bold text-indigo-300 mb-3">Add Teacher & Set Password</h3>
+                <form method="POST" class="space-y-3">
+                    <input type="hidden" name="action" value="add_teacher">
+                    <input type="text" name="t_name" placeholder="Teacher Name" required class="w-full p-2.5 rounded-lg bg-slate-900 border border-slate-600 text-sm">
+                    <input type="text" name="t_subject" placeholder="Book / Subject" required class="w-full p-2.5 rounded-lg bg-slate-900 border border-slate-600 text-sm">
+                    <input type="text" name="t_user" placeholder="Teacher Username" required class="w-full p-2.5 rounded-lg bg-slate-900 border border-slate-600 text-sm">
+                    <input type="text" name="t_pass" placeholder="Set Teacher Password" required class="w-full p-2.5 rounded-lg bg-slate-900 border border-slate-600 text-sm">
+                    <button type="submit" class="bg-indigo-600 text-white font-bold px-4 py-2 rounded-lg text-sm">Create Teacher</button>
+                </form>
+            </div>
+        </div>
+
+        <div class="bg-slate-800 border border-slate-700 rounded-2xl p-6 space-y-4">
+            <h3 class="text-lg font-bold text-white">Add / Manage Test Records</h3>
+            <form method="POST" class="grid sm:grid-cols-5 gap-3">
+                <input type="hidden" name="action" value="admin_add_test">
+                <input type="text" name="roll_no" placeholder="Roll No" required class="p-2.5 rounded-lg bg-slate-900 border border-slate-600 text-sm">
+                <input type="text" name="subject" placeholder="Subject" required class="p-2.5 rounded-lg bg-slate-900 border border-slate-600 text-sm">
+                <input type="text" name="test_title" placeholder="Test Name" required class="p-2.5 rounded-lg bg-slate-900 border border-slate-600 text-sm">
+                <input type="number" step="0.5" name="obtained_marks" placeholder="Obtained" required class="p-2.5 rounded-lg bg-slate-900 border border-slate-600 text-sm">
+                <input type="number" step="0.5" name="total_marks" placeholder="Total" required class="p-2.5 rounded-lg bg-slate-900 border border-slate-600 text-sm">
+                <button type="submit" class="sm:col-span-5 bg-emerald-600 text-white font-bold py-2 rounded-lg text-sm">Add Test Record</button>
+            </form>
+            <div class="space-y-2 text-sm pt-2">
+                {% for r in all_tests %}
+                <div class="flex justify-between items-center bg-slate-900 px-3 py-2 rounded-lg">
+                    <span>Roll <strong>{{ r.roll_no }}</strong> • {{ r.subject }} ({{ r.test_title }}) — <strong>{{ r.obtained_marks }}/{{ r.total_marks }}</strong></span>
+                    <form method="POST">
+                        <input type="hidden" name="action" value="delete_test">
+                        <input type="hidden" name="id" value="{{ r.id }}">
+                        <button class="text-rose-400 text-xs font-bold">Delete</button>
+                    </form>
+                </div>
+                {% endfor %}
+            </div>
+        </div>
+
+        <div class="grid md:grid-cols-3 gap-6">
+            <div class="bg-slate-800 border border-slate-700 rounded-2xl p-5">
+                <h3 class="font-bold text-amber-400 mb-1">Admission Inquiries ({{ admissions|length }})</h3>
+                <p class="text-[11px] text-slate-400 mb-3">Click Load Details to fill Student Entry</p>
+                <div class="space-y-2 text-xs">
+                    {% for a in admissions %}
+                    <div class="bg-slate-900 p-3 rounded-lg border border-slate-700 space-y-2">
+                        <div class="font-bold text-white">{{ a.student_name }} ({{ a.program }})</div>
+                        <div class="text-slate-400">Father: {{ a.father_name }} • {{ a.phone }}</div>
+                        <div class="flex gap-3 items-center pt-1">
+                            <a href="/admin?fill_adm={{ a.id }}" class="bg-amber-500 text-slate-950 font-bold px-2.5 py-1 rounded">Load Details</a>
+                            <form method="POST" class="inline">
+                                <input type="hidden" name="action" value="delete_admission">
+                                <input type="hidden" name="adm_id" value="{{ a.id }}">
+                                <button class="text-rose-400 text-[11px] font-bold">Delete Inquiry</button>
+                            </form>
+                        </div>
+                    </div>
+                    {% endfor %}
+                </div>
+            </div>
+
+            <div class="bg-slate-800 border border-slate-700 rounded-2xl p-5">
+                <h3 class="font-bold text-amber-400 mb-3">Announcements</h3>
+                <form method="POST" class="space-y-2 mb-3">
+                    <input type="hidden" name="action" value="add_announcement">
+                    <input type="text" name="title" placeholder="Title" required class="w-full p-2 rounded bg-slate-900 border border-slate-600 text-xs">
+                    <input type="text" name="details" placeholder="Details" required class="w-full p-2 rounded bg-slate-900 border border-slate-600 text-xs">
+                    <button class="bg-amber-500 text-slate-950 font-bold px-3 py-1.5 rounded text-xs">Post</button>
+                </form>
+                <div class="space-y-1.5 text-xs">
+                    {% for item in announcements %}
+                    <div class="flex justify-between items-center bg-slate-900 p-2 rounded">
+                        <span>{{ item.title }}</span>
+                        <form method="POST">
+                            <input type="hidden" name="action" value="delete_announcement">
+                            <input type="hidden" name="id" value="{{ item.id }}">
+                            <button class="text-rose-400 font-bold">Del</button>
+                        </form>
+                    </div>
+                    {% endfor %}
+                </div>
+            </div>
+
+            <div class="bg-slate-800 border border-slate-700 rounded-2xl p-5">
+                <h3 class="font-bold text-amber-400 mb-3">Study Notes</h3>
+                <form method="POST" class="space-y-2 mb-3">
+                    <input type="hidden" name="action" value="add_note">
+                    <input type="text" name="class_name" placeholder="Class" required class="w-full p-2 rounded bg-slate-900 border border-slate-600 text-xs">
+                    <input type="text" name="subject" placeholder="Subject" required class="w-full p-2 rounded bg-slate-900 border border-slate-600 text-xs">
+                    <input type="text" name="title" placeholder="Topic" required class="w-full p-2 rounded bg-slate-900 border border-slate-600 text-xs">
+                    <input type="url" name="link" placeholder="Link (https://...)" required class="w-full p-2 rounded bg-slate-900 border border-slate-600 text-xs">
+                    <button class="bg-amber-500 text-slate-950 font-bold px-3 py-1.5 rounded text-xs">Add</button>
+                </form>
+                <div class="space-y-1.5 text-xs">
+                    {% for n in notes %}
+                    <div class="flex justify-between items-center bg-slate-900 p-2 rounded">
+                        <span>{{ n.title }}</span>
+                        <form method="POST">
+                            <input type="hidden" name="action" value="delete_note">
+                            <input type="hidden" name="id" value="{{ n.id }}">
+                            <button class="text-rose-400 font-bold">Del</button>
+                        </form>
+                    </div>
+                    {% endfor %}
+                </div>
+            </div>
+        </div>
+    </div>
+    {% endif %}
+</body>
+                          </html>
+                          @app.route("/admin/logout")
+def admin_logout():
+    session.pop("admin_ok", None)
+    return redirect(url_for("admin_portal"))
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000, debug=False)
+                          
